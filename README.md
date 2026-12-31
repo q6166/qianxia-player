@@ -39,8 +39,9 @@ gradle assembleDebug
 
 开发细节、Emby API 对接、IPTV 实现与后续计划见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
 
-## 已知限制
+## 声明
 
 - 直播源为公网第三方源，可能失效
 - 未实现网盘、SMB/WebDAV、多服务器聚合、Trakt、订阅联动、弹幕、EPG
 - 杜比视界/全景声取决于设备解码能力
+- 该项目为ai自动生成，不具备任何内置资源，如有问题可留言。
