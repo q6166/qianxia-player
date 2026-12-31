@@ -77,7 +77,13 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.Coil
+import coil.ImageLoader
 import coil.compose.AsyncImage
+import coil.disk.DiskCache
+import coil.memory.MemoryCache
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 
 private val Bg = Color(0xFF0B1220)
@@ -99,6 +105,26 @@ enum class Tab(val label: String) {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        CrashLog.install(this)
+        // 图片缓存：海报/台标落盘缓存，弱网与二次打开明显更快；
+        // 不严格遵循服务器缓存头（Emby 图片常无缓存头）
+        runCatching {
+            Coil.setImageLoader(
+                ImageLoader.Builder(this)
+                    .memoryCache {
+                        MemoryCache.Builder(this).maxSizePercent(0.25).build()
+                    }
+                    .diskCache {
+                        DiskCache.Builder()
+                            .directory(cacheDir.resolve("image_cache"))
+                            .maxSizeBytes(150L * 1024 * 1024)
+                            .build()
+                    }
+                    .respectCacheHeaders(false)
+                    .crossfade(true)
+                    .build()
+            )
+        }
         val store = SessionStore(this)
         val api = EmbyApi(store)
         setContent {
@@ -251,7 +277,7 @@ fun PosterCard(api: EmbyApi, item: MediaItem, width: Int = 120, onClick: () -> U
                 .background(CardBg2)
         ) {
             AsyncImage(
-                model = api.imageUrl(item.id, "Primary", 400),
+                model = api.imageUrl(item.id, "Primary", 300),
                 contentDescription = item.name,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
@@ -321,12 +347,21 @@ fun ExploreScreen(
         loading = true
         error = null
         try {
-            resume = try { api.resume() } catch (e: Exception) { emptyList() }
-            latest = try {
-                val result = api.latest()
-                if (result.isEmpty()) api.latestFallback() else result
-            } catch (e: Exception) {
-                api.latestFallback()
+            // 继续观看与最新添加并行请求，弱网下少等一个往返
+            coroutineScope {
+                val resumeDeferred = async {
+                    try { api.resume() } catch (e: Exception) { emptyList() }
+                }
+                val latestDeferred = async {
+                    try {
+                        val result = api.latest()
+                        if (result.isEmpty()) api.latestFallback() else result
+                    } catch (e: Exception) {
+                        try { api.latestFallback() } catch (e2: Exception) { emptyList() }
+                    }
+                }
+                resume = resumeDeferred.await()
+                latest = latestDeferred.await()
             }
         } catch (e: Exception) {
             error = e.message ?: "加载失败"
@@ -424,7 +459,7 @@ fun HeroCarousel(api: EmbyApi, items: List<MediaItem>, onOpenItem: (MediaItem) -
                 modifier = Modifier.fillMaxSize().clickable { onOpenItem(item) }
             ) {
                 AsyncImage(
-                    model = api.imageUrl(item.id, "Backdrop", 1000),
+                    model = api.imageUrl(item.id, "Backdrop", 720),
                     contentDescription = item.name,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
@@ -657,9 +692,9 @@ fun LibraryScreen(
         hasMore = true
         loadingMore = true
         try {
-            val first = api.libraryItems(view.id, 0, 100)
+            val first = api.libraryItems(view.id, 0, 60)
             items.addAll(first)
-            hasMore = first.size >= 100
+            hasMore = first.size >= 60
         } catch (e: Exception) {
             error = e.message ?: "加载内容失败"
         } finally {
@@ -731,10 +766,10 @@ fun LibraryScreen(
                                         scope.launch {
                                             try {
                                                 val more = api.libraryItems(
-                                                    view.id, items.size, 100
+                                                    view.id, items.size, 60
                                                 )
                                                 items.addAll(more)
-                                                hasMore = more.size >= 100
+                                                hasMore = more.size >= 60
                                             } catch (e: Exception) {
                                                 error = e.message
                                             } finally {
@@ -967,6 +1002,14 @@ fun SettingsScreen(
                 Column(Modifier.padding(18.dp)) {
                     Text("说明", color = TextMain, fontSize = 17.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(8.dp))
+                    val lastCrash = CrashLog.last(LocalContext.current)
+                    if (lastCrash != null) {
+                        Text(
+                            "最近一次异常记录（发给开发者可帮助排查）：\n$lastCrash",
+                            color = Color(0xFFFF8A80), fontSize = 12.sp, lineHeight = 17.sp
+                        )
+                        Spacer(Modifier.height(10.dp))
+                    }
                     Text(
                         "• 服务器地址示例：局域网 http://192.168.1.10:8096，外网可用 ZeroTier/Tailscale 地址或域名。\n" +
                             "• 密码只用于登录，不会保存在 App 里；只保存登录令牌。\n" +
@@ -1029,12 +1072,20 @@ fun DetailScreen(
         loading = true
         error = null
         try {
-            detail = api.itemDetail(item.id)
-            if (detail.type == "Series") {
-                seasons = api.seasons(detail.id)
+            if (item.type == "Series") {
+                coroutineScope {
+                    val detailDeferred = async { api.itemDetail(item.id) }
+                    val seasonsDeferred = async {
+                        try { api.seasons(item.id) } catch (e: Exception) { emptyList() }
+                    }
+                    detail = detailDeferred.await()
+                    seasons = seasonsDeferred.await()
+                }
                 if (seasons.isNotEmpty()) {
                     selectedSeason = seasons.first()
                 }
+            } else {
+                detail = api.itemDetail(item.id)
             }
         } catch (e: Exception) {
             error = e.message ?: "加载详情失败"
@@ -1066,7 +1117,7 @@ fun DetailScreen(
                         .background(CardBg2)
                 ) {
                     AsyncImage(
-                        model = api.imageUrl(detail.id, "Backdrop", 1000),
+                        model = api.imageUrl(detail.id, "Backdrop", 720),
                         contentDescription = detail.name,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
@@ -1203,7 +1254,7 @@ fun DetailScreen(
                                 .background(CardBg2)
                         ) {
                             AsyncImage(
-                                model = api.imageUrl(episode.id, "Primary", 500),
+                                model = api.imageUrl(episode.id, "Primary", 360),
                                 contentDescription = episode.name,
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()

@@ -89,10 +89,20 @@ class SessionStore(context: Context) {
 }
 
 class EmbyApi(private val store: SessionStore) {
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .build()
+    // 全 App 共享一个 OkHttpClient：复用连接池，避免每次新建客户端重新握手
+    private val client: OkHttpClient get() = sharedClient
+
+    companion object {
+        private val sharedClient: OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .connectionPool(
+                okhttp3.ConnectionPool(8, 5, TimeUnit.MINUTES)
+            )
+            .build()
+    }
 
     val server: String get() = store.server.trimEnd('/')
     val token: String? get() = store.token
@@ -100,7 +110,7 @@ class EmbyApi(private val store: SessionStore) {
 
     private fun authHeader(): String =
         "MediaBrowser Client=\"QianxiaPlayer\", Device=\"Android\", " +
-            "DeviceId=\"${store.deviceId}\", Version=\"0.1\""
+            "DeviceId=\"${store.deviceId}\", Version=\"0.2\""
 
     private fun requestBuilder(url: String): Request.Builder {
         val builder = Request.Builder()
@@ -200,7 +210,7 @@ class EmbyApi(private val store: SessionStore) {
         val uid = requireUser()
         val json = safeGet(
             "$server/Users/$uid/Items/Resume?Limit=$limit&Recursive=true" +
-                "&MediaTypes=Video&Fields=Overview,UserData"
+                "&MediaTypes=Video&Fields=UserData&EnableImageTypes=Primary,Backdrop&ImageTypeLimit=1"
         )
         return parseItems(json.optJSONArray("Items"))
     }
@@ -208,7 +218,7 @@ class EmbyApi(private val store: SessionStore) {
     suspend fun latest(limit: Int = 30): List<MediaItem> {
         val uid = requireUser()
         val url = "$server/Users/$uid/Items/Latest?Limit=$limit" +
-            "&IncludeItemTypes=Movie,Series&Fields=Overview,UserData"
+            "&IncludeItemTypes=Movie,Series&Fields=UserData&EnableImageTypes=Primary,Backdrop&ImageTypeLimit=1"
         val body = try {
             withContext(Dispatchers.IO) {
                 client.newCall(requestBuilder(url).get().build()).execute().use { response ->
@@ -236,7 +246,7 @@ class EmbyApi(private val store: SessionStore) {
         val uid = requireUser()
         val json = safeGet(
             "$server/Users/$uid/Items?Recursive=true&IncludeItemTypes=Movie,Series" +
-                "&SortBy=DateCreated&SortOrder=Descending&Limit=$limit&Fields=Overview,UserData"
+                "&SortBy=DateCreated&SortOrder=Descending&Limit=$limit&Fields=UserData&EnableImageTypes=Primary,Backdrop&ImageTypeLimit=1"
         )
         return parseItems(json.optJSONArray("Items"))
     }
@@ -246,7 +256,7 @@ class EmbyApi(private val store: SessionStore) {
         val json = safeGet(
             "$server/Users/$uid/Items?ParentId=$parentId&Recursive=true" +
                 "&IncludeItemTypes=Movie,Series&SortBy=SortName&SortOrder=Ascending" +
-                "&StartIndex=$startIndex&Limit=$limit&Fields=Overview,UserData"
+                "&StartIndex=$startIndex&Limit=$limit&Fields=UserData&EnableImageTypes=Primary&ImageTypeLimit=1"
         )
         return parseItems(json.optJSONArray("Items"))
     }
@@ -266,7 +276,7 @@ class EmbyApi(private val store: SessionStore) {
     suspend fun episodes(seriesId: String, seasonId: String): List<MediaItem> {
         val uid = requireUser()
         val json = safeGet(
-            "$server/Shows/$seriesId/Episodes?UserId=$uid&SeasonId=$seasonId&Fields=Overview,UserData"
+            "$server/Shows/$seriesId/Episodes?UserId=$uid&SeasonId=$seasonId&Fields=Overview,UserData&EnableImageTypes=Primary&ImageTypeLimit=1"
         )
         return parseItems(json.optJSONArray("Items"))
     }
@@ -276,13 +286,15 @@ class EmbyApi(private val store: SessionStore) {
         val encoded = URLEncoder.encode(term, "UTF-8")
         val json = safeGet(
             "$server/Users/$uid/Items?SearchTerm=$encoded&Recursive=true" +
-                "&IncludeItemTypes=Movie,Series,Episode&Limit=$limit&Fields=Overview,UserData"
+                "&IncludeItemTypes=Movie,Series,Episode&Limit=$limit&Fields=UserData&EnableImageTypes=Primary&ImageTypeLimit=1"
         )
         return parseItems(json.optJSONArray("Items"))
     }
 
     suspend fun playbackInfo(itemId: String): PlaybackInfo {
-        val uid = requireUser()
+        val uid = try { requireUser() } catch (e: Exception) {
+            return PlaybackInfo(null, emptyList())
+        }
         val payload = JSONObject()
             .put("UserId", uid)
             .put("MaxStreamingBitrate", 120_000_000)
@@ -335,9 +347,9 @@ class EmbyApi(private val store: SessionStore) {
         return "$server/Videos/$itemId/stream?Static=true$sourcePart$tokenPart"
     }
 
-    fun imageUrl(itemId: String, type: String, maxWidth: Int = 600): String {
+    fun imageUrl(itemId: String, type: String, maxWidth: Int = 360): String {
         val tokenPart = store.token?.let { "&api_key=$it" }.orEmpty()
-        return "$server/Items/$itemId/Images/$type?MaxWidth=$maxWidth&Quality=90$tokenPart"
+        return "$server/Items/$itemId/Images/$type?MaxWidth=$maxWidth&Quality=75$tokenPart"
     }
 
     suspend fun reportPlaying(itemId: String, positionTicks: Long) {

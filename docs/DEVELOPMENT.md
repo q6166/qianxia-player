@@ -8,7 +8,7 @@
 
 - **Emby 登录**：填写服务器地址、用户名、密码登录；只保存访问令牌（AccessToken）与用户 ID，下次打开免登录；密码不落盘。
 - **探索页**：大海报轮播（Backdrop 图）、继续观看（含进度条）、最新添加。
-- **资源页**：影视库（Views）切换、海报墙网格、分页加载更多（每页 100 条）。
+- **资源页**：影视库（Views）切换、海报墙网格、分页加载更多（每页 60 条）。
 - **详情页**：大剧照、简介、年份、评分、时长；剧集的季/集列表；播放与继续播放。
 - **播放页**：Media3 ExoPlayer 直链播放；外挂字幕自动加载、内嵌字幕轨道选择、倍速、进度拖动、全屏横屏；播放进度上报 Emby（开始/进度/停止），支持断点续播。
 - **直播页**：内置 54 个 IPTV 频道（央视 21 + 卫视 33），按分组展示台标网格；点击播放 HLS 直播流，播放器控制器上下集按钮切台。
@@ -87,7 +87,7 @@ cd ~/workspace/android-player
 所有请求带请求头：
 
 ```
-X-Emby-Authorization: MediaBrowser Client="QianxiaPlayer", Device="Android", DeviceId="<设备UUID>", Version="0.1"
+X-Emby-Authorization: MediaBrowser Client="QianxiaPlayer", Device="Android", DeviceId="<设备UUID>", Version="0.2"
 X-Emby-Token: <AccessToken>   # 登录后
 ```
 
@@ -99,13 +99,13 @@ X-Emby-Token: <AccessToken>   # 登录后
 | 影视库 | `GET /Users/{userId}/Views` |
 | 继续观看 | `GET /Users/{userId}/Items/Resume?Limit=20&Recursive=true&MediaTypes=Video` |
 | 最新添加 | `GET /Users/{userId}/Items/Latest`（返回数组；为空时回退到按 `DateCreated` 排序查询） |
-| 库内条目 | `GET /Users/{userId}/Items?ParentId=...&Recursive=true&IncludeItemTypes=Movie,Series&StartIndex=&Limit=100` |
+| 库内条目 | `GET /Users/{userId}/Items?ParentId=...&Recursive=true&IncludeItemTypes=Movie,Series&StartIndex=&Limit=60` |
 | 条目详情 | `GET /Users/{userId}/Items/{itemId}` |
 | 季 / 集 | `GET /Shows/{seriesId}/Seasons?UserId=`、`GET /Shows/{seriesId}/Episodes?UserId=&SeasonId=` |
 | 搜索 | `GET /Users/{userId}/Items?SearchTerm=...&Recursive=true&IncludeItemTypes=Movie,Series,Episode` |
 | 播放信息 | `POST /Items/{itemId}/PlaybackInfo`，取 `MediaSources[0].Id` 与外挂字幕流 |
 | 播放直链 | `GET /Videos/{itemId}/stream?Static=true&MediaSourceId=...&api_key=<token>` |
-| 图片 | `GET /Items/{itemId}/Images/Primary|Backdrop?MaxWidth=&Quality=90&api_key=<token>` |
+| 图片 | `GET /Items/{itemId}/Images/Primary|Backdrop?MaxWidth=&Quality=75&api_key=<token>` |
 | 进度上报 | `POST /Sessions/Playing`、`/Sessions/Playing/Progress`、`/Sessions/Playing/Stopped`，body 含 `ItemId`、`PositionTicks`、`IsPaused`、`PlayMethod` |
 
 说明：
@@ -138,3 +138,30 @@ X-Emby-Token: <AccessToken>   # 登录后
 4. 网盘与 SMB/WebDAV 资源接入。
 5. 播放器增强：手势亮度/音量、长按倍速、片头片尾跳过、弹幕。
 6. 令牌加密存储（EncryptedSharedPreferences / Keystore）。
+
+
+## v0.2 修复记录（真机反馈）
+
+用户小米真机反馈：直播点击闪退、影片点播放闪退、登录后资源加载慢。
+
+### 闪退修复
+
+- v0.1 播放页在 `onCreate` 中同步创建 media3-ui `PlayerView` 并构建 ExoPlayer，全程无异常兜底；直播与影视两条路径共用该初始化，任一环节在真机上抛异常（布局/主题膨胀、解码器初始化等）即直接闪退，且无任何日志留存。
+- v0.2 播放页改为 `SurfaceView` + 自绘极简控制器（播放/暂停、进度拖动、倍速、上下台、返回、点画面显隐控制栏），不再依赖 media3-ui 布局膨胀。
+- `onCreate` 全程 try/catch：初始化失败显示中文错误页并可返回；播放错误按类型给出中文提示（网络/解码/格式），不再闪退。
+- ExoPlayer 采用保守配置：关闭扩展解码、启用解码器回退、限制缓冲时长、明确音频属性；直播 MediaItem 显式声明 HLS MIME 类型；外挂字幕只挂第一条默认轨，避免多条默认字幕冲突。
+- 新增 `CrashLog`：全局未捕获异常与播放异常写入本地，设置页可查看最近一次异常记录，方便真机排查。
+- `playbackInfo` 的登录态检查移入异常兜底，协程内异常全部捕获。
+
+### 加载优化
+
+- 图片改用更小的缩略图：海报 MaxWidth 400→300、背景图 1000→720、剧集图 500→360，Quality 90→75，弱网/组网带宽下体积明显减小。
+- 探索页「继续观看」与「最新添加」并行请求；详情页详情与季列表并行请求。
+- 列表接口去掉体积大的 `Overview` 字段，限制图片类型与数量（`EnableImageTypes`/`ImageTypeLimit=1`）；海报墙分页 100→60 条。
+- OkHttp 改为全 App 共享单例并配置连接池，复用连接；超时收紧（连接 10s/读 20s）。
+- Coil 配置内存+磁盘（150MB）图片缓存且不严格遵循服务器缓存头，海报与台标二次打开直接命中缓存。
+
+### 验证情况
+
+- v0.2 APK 已离线构建成功并通过 aapt2 校验（versionCode 2 / versionName 0.2）。
+- 构建环境无真机/模拟器，播放链路仍需真机确认：直播点击、影片播放、资源加载速度；若仍异常，设置页的异常记录可定位原因。
