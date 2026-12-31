@@ -28,10 +28,14 @@ import androidx.media3.common.MediaItem as ExoMediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
-import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -50,6 +54,13 @@ class PlayerActivity : ComponentActivity() {
     private var api: EmbyApi? = null
     private var reportedStart = false
     private var isLive = false
+    // 直播重连状态
+    private var channelUrls: ArrayList<String>? = null
+    private var channelNames: ArrayList<String>? = null
+    private var liveRetryCount = 0
+    private var reconnectJob: Job? = null
+    private var bufferingSinceMs = 0L
+    private lateinit var retryLayout: LinearLayout
 
     private lateinit var titleView: TextView
     private lateinit var statusView: TextView
@@ -93,6 +104,8 @@ class PlayerActivity : ComponentActivity() {
         val startPositionMs = intent.getLongExtra(EXTRA_START_MS, 0L).coerceAtLeast(0L)
         val channelUrls = intent.getStringArrayListExtra(EXTRA_CHANNEL_URLS)
         val channelNames = intent.getStringArrayListExtra(EXTRA_CHANNEL_NAMES)
+        this.channelUrls = channelUrls
+        this.channelNames = channelNames
         val channelIndex = intent.getIntExtra(EXTRA_CHANNEL_INDEX, -1)
         isLive = !channelUrls.isNullOrEmpty() && channelIndex in channelUrls.indices
 
@@ -131,6 +144,35 @@ class PlayerActivity : ComponentActivity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.CENTER
             )
+        )
+
+        retryLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+        }
+        retryLayout.addView(Button(this).apply {
+            text = "重试"
+            setOnClickListener {
+                liveRetryCount = 0
+                reconnectLive(immediate = true)
+            }
+        })
+        retryLayout.addView(Button(this).apply {
+            text = "换一台"
+            setOnClickListener {
+                liveRetryCount = 0
+                retryLayout.visibility = View.GONE
+                switchChannel(1, this@PlayerActivity.channelNames)
+            }
+        })
+        root.addView(
+            retryLayout,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            ).apply { topMargin = 160 }
         )
 
         val topBar = LinearLayout(this).apply {
@@ -259,12 +301,49 @@ class PlayerActivity : ComponentActivity() {
         val renderersFactory = DefaultRenderersFactory(this)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
             .setEnableDecoderFallback(true)
-        val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 50_000, 1_500, 3_000)
-            .build()
+        // 直播源分片大、码率高且播放窗口短（实测约 5 个分片/26 秒），
+        // 缓冲策略偏向多囤一点、按时长优先；点播保持原参数不动。
+        val loadControl = if (isLive) {
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(20_000, 60_000, 1_500, 3_000)
+                .setPrioritizeTimeOverSizeThresholds(true)
+                .build()
+        } else {
+            DefaultLoadControl.Builder()
+                .setBufferDurationsMs(15_000, 50_000, 1_500, 3_000)
+                .build()
+        }
+        // 直播请求用常见浏览器 UA、较宽松的读取超时（分片下载慢时不轻易断开）、
+        // 允许跨协议重定向。点播走同一 DataSource 不受影响。
+        val httpDataSourceFactory = DefaultHttpDataSource.Factory()
+            .setUserAgent(
+                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 " +
+                    "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36"
+            )
+            .setConnectTimeoutMs(8_000)
+            .setReadTimeoutMs(20_000)
+            .setAllowCrossProtocolRedirects(true)
+            .setDefaultRequestProperties(mapOf("Accept" to "*/*"))
+        val mediaSourceFactory = DefaultMediaSourceFactory(this)
+            .setDataSourceFactory(httpDataSourceFactory)
+        if (isLive) {
+            // 直播分片偶发 404/超时先在加载层多重试几次（会重新拉播放列表），
+            // 不要一次失败就判「源失效」；点播保持默认重试策略。
+            mediaSourceFactory.setLoadErrorHandlingPolicy(object :
+                DefaultLoadErrorHandlingPolicy() {
+                override fun getMinimumLoadableRetryCount(dataType: Int): Int = 8
+                override fun getRetryDelayMsFor(
+                    loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo
+                ): Long {
+                    val attempt = loadErrorInfo.errorCount.coerceAtLeast(1)
+                    return minOf(1_000L * attempt, 4_000L)
+                }
+            })
+        }
         val exoPlayer = ExoPlayer.Builder(this, renderersFactory)
             .setTrackSelector(DefaultTrackSelector(this))
             .setLoadControl(loadControl)
+            .setMediaSourceFactory(mediaSourceFactory)
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
@@ -279,14 +358,21 @@ class PlayerActivity : ComponentActivity() {
         exoPlayer.addListener(object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
                 CrashLog.record(this@PlayerActivity, "ExoPlayer.onPlayerError", error)
+                // 直播错误大多可恢复（分片过期 404、连接被关、限速超时）：
+                // 先自动重连，耗尽才提示失效。点播保持原提示逻辑。
+                if (isLive && liveRetryCount < MAX_LIVE_RETRIES) {
+                    scheduleLiveReconnect()
+                    return
+                }
                 buffering.visibility = View.GONE
+                if (isLive) retryLayout.visibility = View.VISIBLE
                 val message = when (error.errorCode) {
                     PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
                     PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
                     PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
                     PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ->
                         if (isLive) {
-                            "这个频道暂时播不了（直播源失效或网络不通），可以切到其他频道试试。"
+                            "这个频道多次重连仍播不了（直播源失效或网络太慢），可以点「重试」或换一台试试。"
                         } else {
                             "网络连接失败：请确认 Emby 服务器可达（同一局域网或组网已连接）。"
                         }
@@ -306,7 +392,20 @@ class PlayerActivity : ComponentActivity() {
             override fun onPlaybackStateChanged(state: Int) {
                 buffering.visibility =
                     if (state == Player.STATE_BUFFERING) View.VISIBLE else View.GONE
+                if (state == Player.STATE_BUFFERING) {
+                    if (bufferingSinceMs == 0L) {
+                        bufferingSinceMs = android.os.SystemClock.elapsedRealtime()
+                    }
+                } else {
+                    bufferingSinceMs = 0L
+                }
                 if (state == Player.STATE_READY) {
+                    // 成功出画面后重置重连计数，下次断流重新获得完整重试次数
+                    if (isLive) {
+                        liveRetryCount = 0
+                        reconnectJob?.cancel()
+                        retryLayout.visibility = View.GONE
+                    }
                     statusView.visibility = View.GONE
                     updatePlayPauseLabel()
                     if (embyItemId != null && !reportedStart) {
@@ -330,7 +429,11 @@ class PlayerActivity : ComponentActivity() {
             override fun onMediaItemTransition(mediaItem: ExoMediaItem?, reason: Int) {
                 val name = mediaItem?.mediaMetadata?.title?.toString()
                 if (!name.isNullOrBlank()) titleView.text = name
-                statusView.visibility = View.GONE
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED ||
+                    reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK
+                ) {
+                    statusView.visibility = View.GONE
+                }
             }
         })
 
@@ -338,18 +441,7 @@ class PlayerActivity : ComponentActivity() {
 
         when {
             isLive -> {
-                val items = channelUrls!!.mapIndexed { index, url ->
-                    ExoMediaItem.Builder()
-                        .setUri(Uri.parse(url))
-                        .setMimeType(MimeTypes.APPLICATION_M3U8)
-                        .setMediaMetadata(
-                            androidx.media3.common.MediaMetadata.Builder()
-                                .setTitle(channelNames?.getOrNull(index) ?: "频道 ${index + 1}")
-                                .build()
-                        )
-                        .build()
-                }
-                exoPlayer.setMediaItems(items, channelIndex, 0L)
+                exoPlayer.setMediaItems(buildLiveItems(), channelIndex, 0L)
                 exoPlayer.prepare()
                 exoPlayer.playWhenReady = true
             }
@@ -423,11 +515,84 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
+    private fun buildLiveItems(): List<ExoMediaItem> {
+        val urls = channelUrls.orEmpty()
+        return urls.mapIndexed { index, url ->
+            ExoMediaItem.Builder()
+                .setUri(Uri.parse(url))
+                .setMimeType(MimeTypes.APPLICATION_M3U8)
+                // 直播配置：贴近直播边缘（窗口短，离边缘太远分片会过期 404），
+                // 允许小幅变速追赶/等待，避免掉出播放窗口。
+                .setLiveConfiguration(
+                    ExoMediaItem.LiveConfiguration.Builder()
+                        .setTargetOffsetMs(10_000)
+                        .setMinOffsetMs(5_000)
+                        .setMaxOffsetMs(20_000)
+                        .setMinPlaybackSpeed(0.97f)
+                        .setMaxPlaybackSpeed(1.05f)
+                        .build()
+                )
+                .setMediaMetadata(
+                    androidx.media3.common.MediaMetadata.Builder()
+                        .setTitle(channelNames?.getOrNull(index) ?: "频道 ${index + 1}")
+                        .build()
+                )
+                .build()
+        }
+    }
+
+    /** 直播自动重连：退避 1s/2s/4s…，重建播放列表强制重新拉取 m3u8。 */
+    private fun scheduleLiveReconnect() {
+        if (reconnectJob?.isActive == true) return
+        liveRetryCount++
+        val delayMs = when (liveRetryCount) {
+            1 -> 1_000L
+            2 -> 2_000L
+            else -> 4_000L
+        }
+        buffering.visibility = View.VISIBLE
+        retryLayout.visibility = View.GONE
+        showStatus("直播信号中断，正在重连…（第 $liveRetryCount/$MAX_LIVE_RETRIES 次）")
+        reconnectJob = lifecycleScope.launch {
+            delay(delayMs)
+            reconnectLive(immediate = true)
+        }
+    }
+
+    private fun reconnectLive(immediate: Boolean) {
+        val p = player ?: return
+        val index = p.currentMediaItemIndex.coerceAtLeast(0)
+        bufferingSinceMs = 0L
+        buffering.visibility = View.VISIBLE
+        retryLayout.visibility = View.GONE
+        showStatus("正在重连直播…")
+        runCatching {
+            // 重新设置 MediaItems 会重新拉取播放列表，拿到最新分片窗口
+            p.setMediaItems(buildLiveItems(), index, 0L)
+            p.prepare()
+            p.playWhenReady = true
+        }.onFailure {
+            CrashLog.record(this, "reconnectLive", it)
+            if (liveRetryCount < MAX_LIVE_RETRIES) {
+                scheduleLiveReconnect()
+            } else {
+                buffering.visibility = View.GONE
+                retryLayout.visibility = View.VISIBLE
+                showStatus("这个频道多次重连仍播不了，可以点「重试」或换一台试试。")
+            }
+        }
+    }
+
     private fun switchChannel(delta: Int, channelNames: ArrayList<String>?) {
         val p = player ?: return
         val count = p.mediaItemCount
         if (count <= 0) return
         val target = (p.currentMediaItemIndex + delta).mod(count)
+        // 手动换台：取消待执行的重连并重置计数
+        reconnectJob?.cancel()
+        liveRetryCount = 0
+        bufferingSinceMs = 0L
+        retryLayout.visibility = View.GONE
         statusView.visibility = View.GONE
         buffering.visibility = View.VISIBLE
         p.seekTo(target, 0L)
@@ -444,6 +609,20 @@ class PlayerActivity : ComponentActivity() {
         val p = player ?: return
         if (isLive) {
             if (::timeView.isInitialized) timeView.text = "直播中"
+            // 长时间卡在 buffering（>10s）视为断流，主动重连一次
+            if (p.playbackState == Player.STATE_BUFFERING && bufferingSinceMs > 0L &&
+                reconnectJob?.isActive != true &&
+                android.os.SystemClock.elapsedRealtime() - bufferingSinceMs > 10_000L
+            ) {
+                bufferingSinceMs = 0L
+                if (liveRetryCount < MAX_LIVE_RETRIES) {
+                    scheduleLiveReconnect()
+                } else {
+                    buffering.visibility = View.GONE
+                    retryLayout.visibility = View.VISIBLE
+                    showStatus("直播长时间无信号，可以点「重试」或换一台试试。")
+                }
+            }
             return
         }
         val duration = p.duration
@@ -517,6 +696,7 @@ class PlayerActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        reconnectJob?.cancel()
         uiHandler.removeCallbacks(tickRunnable)
         val p = player
         val itemId = embyItemId
@@ -556,6 +736,7 @@ class PlayerActivity : ComponentActivity() {
     }
 
     companion object {
+        private const val MAX_LIVE_RETRIES = 5
         private const val EXTRA_TITLE = "title"
         private const val EXTRA_URL = "url"
         private const val EXTRA_ITEM_ID = "itemId"

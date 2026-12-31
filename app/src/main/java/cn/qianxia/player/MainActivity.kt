@@ -247,6 +247,58 @@ fun LoadingBox() {
     }
 }
 
+/** 骨架占位：数据未到时先把海报墙版式撑出来，避免整页转圈。 */
+@Composable
+fun PosterSkeletonRow() {
+    LazyRow(
+        contentPadding = PaddingValues(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        items(6) {
+            Column(Modifier.width(120.dp)) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(2f / 3f)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(CardBg2)
+                )
+                Spacer(Modifier.height(6.dp))
+                Box(
+                    Modifier
+                        .fillMaxWidth(0.8f)
+                        .height(14.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(CardBg2)
+                )
+                Spacer(Modifier.height(4.dp))
+                Box(
+                    Modifier
+                        .fillMaxWidth(0.5f)
+                        .height(11.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(CardBg)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun HeroSkeleton() {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .aspectRatio(16f / 10f)
+            .clip(RoundedCornerShape(20.dp))
+            .background(CardBg2),
+        contentAlignment = Alignment.Center
+    ) {
+        CircularProgressIndicator(color = Accent)
+    }
+}
+
 @Composable
 fun ErrorCard(message: String, onRetry: (() -> Unit)? = null) {
     Card(
@@ -276,6 +328,14 @@ fun PosterCard(api: EmbyApi, item: MediaItem, width: Int = 120, onClick: () -> U
                 .clip(RoundedCornerShape(12.dp))
                 .background(CardBg2)
         ) {
+            // 标题先行：图片未到时先显示片名首字占位，海报墙骨架立即可见
+            Text(
+                item.name.take(1),
+                color = TextSub,
+                fontSize = 34.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.align(Alignment.Center)
+            )
             AsyncImage(
                 model = api.imageUrl(item.id, "Primary", 300),
                 contentDescription = item.name,
@@ -347,21 +407,21 @@ fun ExploreScreen(
         loading = true
         error = null
         try {
-            // 继续观看与最新添加并行请求，弱网下少等一个往返
+            // 渐进加载：两个区块并行请求，谁先回来谁先渲染，不互相等待
             coroutineScope {
-                val resumeDeferred = async {
-                    try { api.resume() } catch (e: Exception) { emptyList() }
+                val resumeJob = launch {
+                    resume = try { api.resume() } catch (e: Exception) { emptyList() }
                 }
-                val latestDeferred = async {
-                    try {
+                val latestJob = launch {
+                    latest = try {
                         val result = api.latest()
                         if (result.isEmpty()) api.latestFallback() else result
                     } catch (e: Exception) {
                         try { api.latestFallback() } catch (e2: Exception) { emptyList() }
                     }
                 }
-                resume = resumeDeferred.await()
-                latest = latestDeferred.await()
+                resumeJob.join()
+                latestJob.join()
             }
         } catch (e: Exception) {
             error = e.message ?: "加载失败"
@@ -392,15 +452,16 @@ fun ExploreScreen(
             }
         }
 
-        if (loading) {
-            item { LoadingBox() }
-        } else if (error != null) {
+        if (error != null && resume.isEmpty() && latest.isEmpty()) {
             item { ErrorCard(error!!) { reloadKey++ } }
         } else {
+            // 首屏骨架先行，数据到了逐块替换
             if (latest.isNotEmpty()) {
                 item {
                     HeroCarousel(api = api, items = latest.take(5), onOpenItem = onOpenItem)
                 }
+            } else if (loading) {
+                item { HeroSkeleton() }
             }
             if (resume.isNotEmpty()) {
                 item { SectionTitle("继续观看") }
@@ -414,6 +475,9 @@ fun ExploreScreen(
                         }
                     }
                 }
+            } else if (loading) {
+                item { SectionTitle("继续观看") }
+                item { PosterSkeletonRow() }
             }
             if (latest.isNotEmpty()) {
                 item { SectionTitle("最新添加") }
@@ -427,8 +491,11 @@ fun ExploreScreen(
                         }
                     }
                 }
+            } else if (loading) {
+                item { SectionTitle("最新添加") }
+                item { PosterSkeletonRow() }
             }
-            if (resume.isEmpty() && latest.isEmpty()) {
+            if (!loading && resume.isEmpty() && latest.isEmpty()) {
                 item {
                     ErrorCard("影视库里暂时没有可显示的电影或剧集，请确认 Emby 已完成扫描。") {
                         reloadKey++
@@ -692,11 +759,21 @@ fun LibraryScreen(
         hasMore = true
         loadingMore = true
         try {
-            val first = api.libraryItems(view.id, 0, 60)
+            // 渐进加载：先拿首屏 24 条把海报墙显示出来，
+            // 再后台补齐到 60 条，用户不用等整页数据。
+            val first = api.libraryItems(view.id, 0, 24)
             items.addAll(first)
-            hasMore = first.size >= 60
+            hasMore = first.size >= 24
+            if (first.size >= 24) {
+                val rest = api.libraryItems(view.id, items.size, 36)
+                // 期间用户可能已切换影视库，避免把旧库条目混进来
+                if (selectedView?.id == view.id) {
+                    items.addAll(rest)
+                    hasMore = rest.size >= 36
+                }
+            }
         } catch (e: Exception) {
-            error = e.message ?: "加载内容失败"
+            if (items.isEmpty()) error = e.message ?: "加载内容失败"
         } finally {
             loadingMore = false
         }
@@ -739,7 +816,35 @@ fun LibraryScreen(
                 }
                 Spacer(Modifier.height(12.dp))
             }
-            if (items.isEmpty() && !loadingMore) {
+            if (items.isEmpty() && loadingMore) {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(3),
+                    contentPadding = PaddingValues(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    items(12) {
+                        Column {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(2f / 3f)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(CardBg2)
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Box(
+                                Modifier
+                                    .fillMaxWidth(0.8f)
+                                    .height(14.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(CardBg2)
+                            )
+                        }
+                    }
+                }
+            } else if (items.isEmpty() && !loadingMore) {
                 ErrorCard("这个影视库里没有电影或剧集。")
             } else {
                 LazyVerticalGrid(
@@ -1194,6 +1299,8 @@ fun DetailScreen(
                         }
                         Spacer(Modifier.height(16.dp))
                     }
+                    // 详情渐进填充：先显示已有海报/标题/年份，
+                    // 简介与季/集后台加载后补上，不整页等待。
                     if (!detail.overview.isNullOrBlank()) {
                         Text(
                             detail.overview!!,
@@ -1201,10 +1308,26 @@ fun DetailScreen(
                             fontSize = 15.sp,
                             lineHeight = 23.sp
                         )
-                    }
-                    if (loading) {
-                        Spacer(Modifier.height(16.dp))
-                        LoadingBox()
+                    } else if (loading) {
+                        Column {
+                            Box(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(14.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(CardBg2)
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Box(
+                                Modifier
+                                    .fillMaxWidth(0.7f)
+                                    .height(14.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(CardBg2)
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            Text("正在加载详情…", color = TextSub, fontSize = 13.sp)
+                        }
                     }
                     if (error != null) {
                         Spacer(Modifier.height(12.dp))
@@ -1213,6 +1336,46 @@ fun DetailScreen(
                 }
             }
 
+            if (detail.type == "Series" && seasons.isEmpty() && loading) {
+                item {
+                    Column(Modifier.padding(horizontal = 16.dp)) {
+                        repeat(3) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    Modifier
+                                        .width(140.dp)
+                                        .aspectRatio(16f / 9f)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(CardBg2)
+                                )
+                                Spacer(Modifier.width(14.dp))
+                                Column {
+                                    Box(
+                                        Modifier
+                                            .fillMaxWidth(0.6f)
+                                            .height(15.dp)
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(CardBg2)
+                                    )
+                                    Spacer(Modifier.height(6.dp))
+                                    Box(
+                                        Modifier
+                                            .fillMaxWidth(0.4f)
+                                            .height(12.dp)
+                                            .clip(RoundedCornerShape(4.dp))
+                                            .background(CardBg)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if (detail.type == "Series" && seasons.isNotEmpty()) {
                 item {
                     LazyRow(

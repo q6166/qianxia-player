@@ -110,7 +110,7 @@ class EmbyApi(private val store: SessionStore) {
 
     private fun authHeader(): String =
         "MediaBrowser Client=\"QianxiaPlayer\", Device=\"Android\", " +
-            "DeviceId=\"${store.deviceId}\", Version=\"0.2\""
+            "DeviceId=\"${store.deviceId}\", Version=\"0.3\""
 
     private fun requestBuilder(url: String): Request.Builder {
         val builder = Request.Builder()
