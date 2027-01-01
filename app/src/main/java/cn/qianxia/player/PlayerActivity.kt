@@ -58,6 +58,8 @@ class PlayerActivity : ComponentActivity() {
     private var channelUrls: ArrayList<String>? = null
     private var channelNames: ArrayList<String>? = null
     private var liveRetryCount = 0
+    // v0.4：当前频道是否正在用备用源（仅对有备用源的频道有效，换台重置回主源）
+    private var usingBackupSource = false
     private var reconnectJob: Job? = null
     private var bufferingSinceMs = 0L
     private lateinit var retryLayout: LinearLayout
@@ -154,7 +156,9 @@ class PlayerActivity : ComponentActivity() {
         retryLayout.addView(Button(this).apply {
             text = "重试"
             setOnClickListener {
+                // 手动重试从主源重新开始
                 liveRetryCount = 0
+                usingBackupSource = false
                 reconnectLive(immediate = true)
             }
         })
@@ -441,7 +445,7 @@ class PlayerActivity : ComponentActivity() {
 
         when {
             isLive -> {
-                exoPlayer.setMediaItems(buildLiveItems(), channelIndex, 0L)
+                exoPlayer.setMediaItems(buildLiveItems(channelIndex), channelIndex, 0L)
                 exoPlayer.prepare()
                 exoPlayer.playWhenReady = true
             }
@@ -515,11 +519,50 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
-    private fun buildLiveItems(): List<ExoMediaItem> {
+    /**
+     * v0.4 备用源：按频道名查表生成备用 URL。备用服务器
+     * `36.110.54.118:866` 的 id 编排与主源不同（例如 CCTV-5+ 主源 id 6、
+     * 备用 id 13；湖南卫视主源 id 32、备用 id 24），且东方卫视、浙江卫视、
+     * CGTN 的主源根本不是主源服务器的 `/hls/{id}/` 格式，所以不能按
+     * 主源 id 推导，必须按频道名查 [BACKUP_ID_BY_CHANNEL_NAME]。
+     * 表中 23 个频道的对应关系已于 2026-12-31 逐个抽帧核验备用源的
+     * 真实频道台标；不在表中的频道没有已核验的备用源，返回 null，
+     * 行为与 v0.3 一致，不做任何猜测映射。
+     */
+    private fun backupUrlFor(channelName: String?): String? {
+        val name = channelName?.trim()?.replace(Regex("\\s+"), " ") ?: return null
+        if (name.isEmpty()) return null
+        // 先精确匹配（频道名以 assets/tv-full.m3u 为准）；再做包含容错
+        // （如名称带 HD 等后缀），按 key 长度从长到短匹配，且 key 含完整
+        // 频道名（如「CCTV-1 综合」），不会把 CCTV-10/11 误配到 CCTV-1，
+        // 也不会把「CCTV-5+ 体育赛事」误配到「CCTV-5 体育」。
+        val backupId = BACKUP_ID_BY_CHANNEL_NAME[name]
+            ?: BACKUP_ID_BY_CHANNEL_NAME.entries
+                .sortedByDescending { it.key.length }
+                .firstOrNull { name.contains(it.key) }
+                ?.value
+            ?: return null
+        return "http://36.110.54.118:866/hls/$backupId/index.m3u8"
+    }
+
+    private fun currentChannelHasBackup(): Boolean {
+        val index = player?.currentMediaItemIndex ?: return false
+        return backupUrlFor(channelNames?.getOrNull(index)) != null
+    }
+
+    private fun buildLiveItems(currentIndex: Int): List<ExoMediaItem> {
         val urls = channelUrls.orEmpty()
         return urls.mapIndexed { index, url ->
+            // 只有当前频道在切到备用源时换地址，其余频道始终主源，
+            // 这样手动换台天然回到主源优先。
+            val effectiveUrl =
+                if (index == currentIndex && usingBackupSource) {
+                    backupUrlFor(channelNames?.getOrNull(index)) ?: url
+                } else {
+                    url
+                }
             ExoMediaItem.Builder()
-                .setUri(Uri.parse(url))
+                .setUri(Uri.parse(effectiveUrl))
                 .setMimeType(MimeTypes.APPLICATION_M3U8)
                 // 直播配置：贴近直播边缘（窗口短，离边缘太远分片会过期 404），
                 // 允许小幅变速追赶/等待，避免掉出播放窗口。
@@ -541,7 +584,12 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
-    /** 直播自动重连：退避 1s/2s/4s…，重建播放列表强制重新拉取 m3u8。 */
+    /**
+     * 直播自动重连：退避 1s/2s/4s…，重建播放列表强制重新拉取 m3u8。
+     * v0.4 备用源切换：有备用源的频道先在当前源重连 2 次，第 3 次起
+     * 在主/备源之间轮换（切备用 → 切回主 → 再切备用），总次数仍为
+     * v0.3 的 5 次上限；无备用源的频道行为与 v0.3 完全一致。
+     */
     private fun scheduleLiveReconnect() {
         if (reconnectJob?.isActive == true) return
         liveRetryCount++
@@ -552,7 +600,17 @@ class PlayerActivity : ComponentActivity() {
         }
         buffering.visibility = View.VISIBLE
         retryLayout.visibility = View.GONE
-        showStatus("直播信号中断，正在重连…（第 $liveRetryCount/$MAX_LIVE_RETRIES 次）")
+        var status = "直播信号中断，正在重连…（第 $liveRetryCount/$MAX_LIVE_RETRIES 次）"
+        if (liveRetryCount >= 3 && currentChannelHasBackup()) {
+            usingBackupSource = !usingBackupSource
+            status = if (usingBackupSource) {
+                Toast.makeText(this, "已切换备用源", Toast.LENGTH_SHORT).show()
+                "主源信号中断，已切换备用源，正在重连…（第 $liveRetryCount/$MAX_LIVE_RETRIES 次）"
+            } else {
+                "备用源信号中断，切回主源重连…（第 $liveRetryCount/$MAX_LIVE_RETRIES 次）"
+            }
+        }
+        showStatus(status)
         reconnectJob = lifecycleScope.launch {
             delay(delayMs)
             reconnectLive(immediate = true)
@@ -565,10 +623,10 @@ class PlayerActivity : ComponentActivity() {
         bufferingSinceMs = 0L
         buffering.visibility = View.VISIBLE
         retryLayout.visibility = View.GONE
-        showStatus("正在重连直播…")
+        showStatus(if (usingBackupSource) "已切换备用源，正在重连直播…" else "正在重连直播…")
         runCatching {
             // 重新设置 MediaItems 会重新拉取播放列表，拿到最新分片窗口
-            p.setMediaItems(buildLiveItems(), index, 0L)
+            p.setMediaItems(buildLiveItems(index), index, 0L)
             p.prepare()
             p.playWhenReady = true
         }.onFailure {
@@ -588,14 +646,24 @@ class PlayerActivity : ComponentActivity() {
         val count = p.mediaItemCount
         if (count <= 0) return
         val target = (p.currentMediaItemIndex + delta).mod(count)
-        // 手动换台：取消待执行的重连并重置计数
+        // 手动换台：取消待执行的重连、重置计数，并回到主源优先
         reconnectJob?.cancel()
         liveRetryCount = 0
+        val wasUsingBackup = usingBackupSource
+        usingBackupSource = false
         bufferingSinceMs = 0L
         retryLayout.visibility = View.GONE
         statusView.visibility = View.GONE
         buffering.visibility = View.VISIBLE
-        p.seekTo(target, 0L)
+        if (wasUsingBackup) {
+            // 播放列表里当前频道嵌的是备用源地址，重建以确保切回主源
+            runCatching {
+                p.setMediaItems(buildLiveItems(target), target, 0L)
+                p.prepare()
+            }.onFailure { CrashLog.record(this, "switchChannel", it) }
+        } else {
+            p.seekTo(target, 0L)
+        }
         p.playWhenReady = true
         channelNames?.getOrNull(target)?.let { titleView.text = it }
     }
@@ -737,6 +805,35 @@ class PlayerActivity : ComponentActivity() {
 
     companion object {
         private const val MAX_LIVE_RETRIES = 5
+        // 频道名 → 备用服务器 36.110.54.118:866 的 id，备用 URL 为
+        // http://36.110.54.118:866/hls/{id}/index.m3u8。
+        // 2026-12-31 逐个抽帧核验备用源真实频道台标后确认，共 23 个频道；
+        // 频道名以 assets/tv-full.m3u 为准。不在表中的频道无已核验备用源。
+        private val BACKUP_ID_BY_CHANNEL_NAME = mapOf(
+            "CCTV-1 综合" to 1,
+            "CCTV-2 财经" to 2,
+            "CCTV-3 综艺" to 3,
+            "CCTV-4 中文国际" to 4,
+            "CCTV-5 体育" to 5,
+            "CCTV-5+ 体育赛事" to 13,
+            "CCTV-6 电影" to 6,
+            "CCTV-7 国防军事" to 7,
+            "CCTV-8 电视剧" to 8,
+            "CCTV-9 纪录" to 9,
+            "CCTV-10 科教" to 10,
+            "CCTV-12 社会与法" to 11,
+            "CCTV-14 少儿" to 12,
+            "CGTN 英语" to 17,
+            "东方卫视" to 28,
+            "湖南卫视" to 24,
+            "浙江卫视" to 29,
+            "江苏卫视" to 27,
+            "北京卫视" to 14,
+            "广东卫视" to 32,
+            "深圳卫视" to 26,
+            "山东卫视" to 33,
+            "湖北卫视" to 30
+        )
         private const val EXTRA_TITLE = "title"
         private const val EXTRA_URL = "url"
         private const val EXTRA_ITEM_ID = "itemId"
